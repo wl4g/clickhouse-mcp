@@ -1,0 +1,299 @@
+package main
+
+import (
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMode_IsValid(t *testing.T) {
+	cases := []struct {
+		mode  Mode
+		valid bool
+	}{
+		{ModeReadOnly, true},
+		{ModeReadWrite, true},
+		{Mode(""), false},
+		{Mode("readonly "), false},
+		{Mode("READONLY"), false},
+		{Mode("rw"), false},
+	}
+	for _, tc := range cases {
+		if got := tc.mode.IsValid(); got != tc.valid {
+			t.Errorf("Mode(%q).IsValid() = %v, want %v", tc.mode, got, tc.valid)
+		}
+	}
+}
+
+func TestMode_String(t *testing.T) {
+	if got := ModeReadOnly.String(); got != "readonly" {
+		t.Errorf("ModeReadOnly.String() = %q, want %q", got, "readonly")
+	}
+	if got := ModeReadWrite.String(); got != "readwrite" {
+		t.Errorf("ModeReadWrite.String() = %q, want %q", got, "readwrite")
+	}
+}
+
+func TestMode_UnmarshalText(t *testing.T) {
+	cases := []struct {
+		input   string
+		want    Mode
+		wantErr bool
+	}{
+		{"readonly", ModeReadOnly, false},
+		{"readwrite", ModeReadWrite, false},
+		{"", Mode(""), true},
+		{"unknown", Mode(""), true},
+		{"READONLY", Mode(""), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			var m Mode
+			err := m.UnmarshalText([]byte(tc.input))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("UnmarshalText(%q) err = %v, wantErr = %v", tc.input, err, tc.wantErr)
+			}
+			if m != tc.want {
+				t.Errorf("UnmarshalText(%q) m = %q, want %q", tc.input, m, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfig(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantErr string // substring match; empty means success expected
+		check   func(t *testing.T, c *config)
+	}{
+		{
+			name: "defaults applied with only required URL",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+			},
+			check: func(t *testing.T, c *config) {
+				if c.ClickHouse.Addr != "http://localhost:8123" {
+					t.Errorf("URL = %q", c.ClickHouse.Addr)
+				}
+				if c.ClickHouse.Username != "" {
+					t.Errorf("username override = %q, want empty", c.ClickHouse.Username)
+				}
+				if c.ClickHouse.QueryTimeout != 30*time.Second {
+					t.Errorf("timeout default = %s", c.ClickHouse.QueryTimeout)
+				}
+				if c.ClickHouse.MaxRows != 1000 {
+					t.Errorf("max rows default = %d", c.ClickHouse.MaxRows)
+				}
+				if c.Mode != ModeReadOnly {
+					t.Errorf("mode default = %s", c.Mode)
+				}
+				if c.LogLevel != slog.LevelInfo {
+					t.Errorf("log level default = %s", c.LogLevel)
+				}
+			},
+		},
+		{
+			name:    "missing URL returns clear error",
+			env:     map[string]string{},
+			wantErr: "CLICKHOUSE_URL is required",
+		},
+		{
+			name: "unparseable timeout",
+			env: map[string]string{
+				"CLICKHOUSE_URL":    "http://localhost:8123",
+				"MCP_QUERY_TIMEOUT": "not-a-duration",
+			},
+			wantErr: "MCP_QUERY_TIMEOUT",
+		},
+		{
+			name: "negative timeout rejected",
+			env: map[string]string{
+				"CLICKHOUSE_URL":    "http://localhost:8123",
+				"MCP_QUERY_TIMEOUT": "-1s",
+			},
+			wantErr: "must be positive",
+		},
+		{
+			name: "zero timeout rejected",
+			env: map[string]string{
+				"CLICKHOUSE_URL":    "http://localhost:8123",
+				"MCP_QUERY_TIMEOUT": "0s",
+			},
+			wantErr: "must be positive",
+		},
+		{
+			name: "non-numeric max rows",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+				"MCP_MAX_ROWS":   "abc",
+			},
+			wantErr: "MCP_MAX_ROWS",
+		},
+		{
+			name: "zero max rows rejected",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+				"MCP_MAX_ROWS":   "0",
+			},
+			wantErr: "must be positive",
+		},
+		{
+			name: "negative max rows rejected",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+				"MCP_MAX_ROWS":   "-5",
+			},
+			wantErr: "must be positive",
+		},
+		{
+			name: "unknown mode",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+				"MCP_MODE":       "yolo",
+			},
+			wantErr: "MCP_MODE",
+		},
+		{
+			name: "readwrite mode is honored",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+				"MCP_MODE":       "readwrite",
+			},
+			check: func(t *testing.T, c *config) {
+				if c.Mode != ModeReadWrite {
+					t.Errorf("Mode = %s, want readwrite", c.Mode)
+				}
+			},
+		},
+		{
+			name: "unknown log level",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+				"MCP_LOG_LEVEL":  "verbose",
+			},
+			wantErr: "MCP_LOG_LEVEL",
+		},
+		{
+			name: "debug log level is honored",
+			env: map[string]string{
+				"CLICKHOUSE_URL": "http://localhost:8123",
+				"MCP_LOG_LEVEL":  "debug",
+			},
+			check: func(t *testing.T, c *config) {
+				if c.LogLevel != slog.LevelDebug {
+					t.Errorf("LogLevel = %s, want debug", c.LogLevel)
+				}
+			},
+		},
+		{
+			name: "credentials propagated",
+			env: map[string]string{
+				"CLICKHOUSE_URL":      "http://chnode:8123",
+				"CLICKHOUSE_USERNAME": "analytics_ro",
+				"CLICKHOUSE_PASSWORD": "s3cret",
+			},
+			check: func(t *testing.T, c *config) {
+				if c.ClickHouse.Username != "analytics_ro" {
+					t.Errorf("Username = %q", c.ClickHouse.Username)
+				}
+				if c.ClickHouse.Password != "s3cret" {
+					t.Errorf("Password not propagated")
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			cfg, err := loadConfig("", "")
+
+			switch {
+			case tc.wantErr != "" && err == nil:
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
+				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if tc.check != nil {
+				if cfg == nil {
+					t.Fatal("config is nil but no error was returned")
+				}
+				tc.check(t, cfg)
+			}
+		})
+	}
+}
+
+func TestLoadConfigFilesPrecedence(t *testing.T) {
+	clearConfigEnv(t)
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	envPath := filepath.Join(dir, "settings.env")
+	yaml := `clickhouse:
+  url: yaml-host:9000
+  username: file-reader
+  database: metrics
+query_timeout: 15s
+mgmt:
+  enabled: false
+  port: 9191
+`
+	if err := os.WriteFile(configPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envPath, []byte("MCP__CLICKHOUSE__URL=env-file-host:9000\nCLICKHOUSE_USERNAME=env-reader\nCLICKHOUSE_PASSWORD=\"fixture password\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLICKHOUSE_URL", "process-host:9000")
+	cfg, err := loadConfig(configPath, envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ClickHouse.Addr != "process-host:9000" || cfg.ClickHouse.Username != "env-reader" ||
+		cfg.ClickHouse.Password != "fixture password" || cfg.ClickHouse.Database != "metrics" {
+		t.Error("unexpected ClickHouse settings after applying configuration precedence")
+	}
+	if cfg.ClickHouse.QueryTimeout != 15*time.Second || cfg.ClickHouse.MaxRows != 1000 || cfg.Mgmt.Enabled || cfg.Mgmt.Port != 9191 {
+		t.Error("unexpected YAML settings or application defaults")
+	}
+}
+
+func clearConfigEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"CLICKHOUSE_URL",
+		"CLICKHOUSE_USERNAME",
+		"CLICKHOUSE_PASSWORD",
+		"CLICKHOUSE_DATABASE",
+		"MCP_QUERY_TIMEOUT",
+		"MCP_MAX_ROWS",
+		"MCP_MODE",
+		"MCP_LOG_LEVEL",
+		"MCP__CLICKHOUSE__URL",
+		"MCP__CLICKHOUSE__USERNAME",
+		"MCP__CLICKHOUSE__PASSWORD",
+		"MCP__CLICKHOUSE__DATABASE",
+		"MCP__QUERY_TIMEOUT",
+		"MCP__MAX_ROWS",
+		"MCP__MODE",
+		"MCP__LOG_LEVEL",
+		"MCP__SERVER__HOST",
+		"MCP__MGMT__ENABLED",
+		"MCP__MGMT__HOST",
+		"MCP__MGMT__PORT",
+	} {
+		t.Setenv(key, "")
+	}
+}

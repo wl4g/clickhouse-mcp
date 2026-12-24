@@ -32,3 +32,23 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Build output
+/bin/
+/dist/
+/mcp-clickhouse
+
+# Vendored deps (we use modules)
+/vendor/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Environment files
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
